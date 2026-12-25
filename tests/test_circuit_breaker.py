@@ -357,6 +357,22 @@ async def test_quarantine_is_respected_when_automatic_fallback_disabled(factory)
     assert len(calls) == 1
 
 
+async def test_cloudflare_activation_denied_is_redacted(factory, caplog):
+    create, _ = factory
+    service = create(lambda _: httpx.Response(
+        403, json={"errors": [{"code": 5018, "message": "not allowed SECRET"}]}
+    ))
+    service._cloudflare_client = service._openrouter_client
+    service._settings.cloudflare_account_id = "id"
+    service._settings.cloudflare_accept_meta_license = True
+    storage = AsyncMock()
+    storage.get_runtime_setting.return_value = None
+    await service.initialize_cloudflare(storage)
+    assert "5018" in caplog.text and "SECRET" not in caplog.text
+    assert service._cloudflare_client is None
+    storage.set_runtime_setting.assert_not_awaited()
+
+
 async def test_cloudflare_activation_requires_consent_and_runs_once(factory):
     create, _ = factory
     calls = []

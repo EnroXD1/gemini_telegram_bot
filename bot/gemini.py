@@ -510,6 +510,22 @@ class GeminiService:
                 await storage.set_runtime_setting(key, "verified")
                 logger.info("Cloudflare Vision startup check passed")
         except Exception as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                response = exc.response
+                codes = re.findall(r'"code"\s*:\s*"?(\d{1,8})\b', response.text[:4096])
+                message = response.text[:4096].lower()
+                hints = [
+                    word for word in (
+                        "authentication", "permission", "license", "email", "verified",
+                        "paid", "country", "region", "banned", "blocked", "access denied",
+                        "not allowed", "forbidden", "jurisdiction", "restricted", "location",
+                    ) if word in message
+                ]
+                logger.warning(
+                    "Cloudflare diagnostic codes=%s hints=%s path_ok=%s",
+                    codes[:4], hints,
+                    response.request.url.path.startswith(f"/client/v4/accounts/{account}/ai/"),
+                )
             logger.warning(
                 "Cloudflare setup failed stage=%s type=%s status=%s",
                 stage, type(exc).__name__, _error_code(exc),
