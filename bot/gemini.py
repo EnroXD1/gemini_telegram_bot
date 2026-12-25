@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import hashlib
+import io
 import json
 import logging
 import math
@@ -21,6 +23,7 @@ from typing import Any
 import httpx
 from google import genai
 from google.genai import types
+from PIL import Image
 
 from .config import DEFAULT_GROQ_VISION_MODEL, Settings
 from .gemini_response import (
@@ -38,6 +41,7 @@ logger = logging.getLogger(__name__)
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/"
 OPENROUTER_APP_URL = "https://github.com/EnroXD1/gemini_telegram_bot"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1/"
+CLOUDFLARE_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 _GROQ_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _GROQ_MAX_IMAGES = 3
 _OPENROUTER_MEDIA_UNSUPPORTED_MODELS = frozenset(
@@ -221,6 +225,16 @@ class GeminiService:
         self._client: Any | None = None
         self._openrouter_client: httpx.AsyncClient | None = None
         self._groq_client: httpx.AsyncClient | None = None
+        self._cloudflare_client: httpx.AsyncClient | None = None
+        if getattr(settings, "cloudflare_api_token", ""):
+            self._cloudflare_client = httpx.AsyncClient(
+                base_url=(
+                    "https://api.cloudflare.com/client/v4/accounts/"
+                    f"{settings.cloudflare_account_id}/ai/v1/"
+                ),
+                headers={"Authorization": f"Bearer {settings.cloudflare_api_token}"},
+                timeout=settings.gemini_timeout_seconds,
+            )
         self._provider = settings.ai_provider
         if self._provider == "openrouter":
             self._model = getattr(settings, "openrouter_model", "openrouter/free")
@@ -403,7 +417,7 @@ class GeminiService:
     @property
     def uses_local_history(self) -> bool:
         return (
-            self._provider in {"openrouter", "groq"}
+            self._provider in {"openrouter", "groq", "cloudflare"}
             or self._key_pool(self._provider) is not None
         )
 
@@ -415,6 +429,8 @@ class GeminiService:
             providers["openrouter"] = self._settings.openrouter_model
         if self._groq_client is not None:
             providers["groq"] = self._settings.groq_model
+        if getattr(self, "_cloudflare_client", None) is not None:
+            providers["cloudflare"] = CLOUDFLARE_MODEL
         return providers
 
     def select_model(self, provider: str, model: str | None = None) -> tuple[str, str]:
@@ -424,18 +440,21 @@ class GeminiService:
             "or": "openrouter",
             "openrouter": "openrouter",
             "groq": "groq",
+            "cloudflare": "cloudflare",
         }
         normalized = aliases.get(provider.strip().lower())
         available = self.configured_providers()
         if normalized is None:
             raise ModelSelectionError(
-                "Неизвестный провайдер. Используйте google, openrouter или groq."
+                "Неизвестный провайдер. Используйте google, openrouter, groq или cloudflare."
             )
         if normalized not in available:
             raise ModelSelectionError(
                 f"Провайдер {normalized} не настроен: для него нет API-ключа."
             )
         selected_model = (model or available[normalized]).strip()
+        if normalized == "cloudflare" and selected_model != CLOUDFLARE_MODEL:
+            raise ModelSelectionError("Для Cloudflare доступна только Llama 3.2 Vision.")
         if not selected_model or len(selected_model) > 200:
             raise ModelSelectionError("ID модели должен содержать от 1 до 200 символов.")
         if any(ord(character) < 32 for character in selected_model):
@@ -453,6 +472,51 @@ class GeminiService:
             cooldowns.pop((normalized, selected_model), None)
         return normalized, selected_model
 
+    async def initialize_cloudflare(self, storage: Any) -> None:
+        """Explicit opt-in only. Never submit user content for the startup check."""
+        client = self._cloudflare_client
+        if client is None or not getattr(
+            self._settings, "cloudflare_accept_meta_license", False
+        ):
+            return
+        account = self._settings.cloudflare_account_id
+        marker = hashlib.sha256(f"{account}:{CLOUDFLARE_MODEL}".encode()).hexdigest()
+        key = "cloudflare_setup_" + marker
+        stage = "activation"
+        try:
+            state = await storage.get_runtime_setting(key)
+            if state == "verified":
+                return
+            async with asyncio.timeout(35):
+                if state != "accepted":
+                    response = await client.post(
+                        f"../run/{CLOUDFLARE_MODEL}", json={"prompt": "agree"}
+                    )
+                    response.raise_for_status()
+                    if response.json().get("success") is not True:
+                        raise ValueError("Activation not confirmed")
+                    await storage.set_runtime_setting(key, "accepted")
+                    logger.info("Cloudflare Meta activation acknowledged")
+                stage = "vision"
+                buf = io.BytesIO()
+                Image.new("RGB", (128, 128), "red").save(buf, "PNG")
+                photo = MediaPayload("test", "image", "image/png", buf.getvalue())
+                result = await self._generate_compatible(
+                    PromptBundle("What color is the image? One word in English.", (photo,)),
+                    None, (), model=CLOUDFLARE_MODEL, provider="cloudflare",
+                )
+                if not re.search(r"\bred\b|красн", result.text, re.I):
+                    raise ValueError("Unexpected image answer")
+                await storage.set_runtime_setting(key, "verified")
+                logger.info("Cloudflare Vision startup check passed")
+        except Exception as exc:
+            logger.warning(
+                "Cloudflare setup failed stage=%s type=%s status=%s",
+                stage, type(exc).__name__, _error_code(exc),
+            )
+            self._cloudflare_client = None
+            await client.aclose()
+
     async def close(self) -> None:
         closers = []
         if self._openrouter_client is not None:
@@ -461,6 +525,9 @@ class GeminiService:
         if self._groq_client is not None:
             closers.append(self._groq_client.aclose())
             self._groq_client = None
+        if getattr(self, "_cloudflare_client", None) is not None:
+            closers.append(self._cloudflare_client.aclose())
+            self._cloudflare_client = None
         clients = list(getattr(self, "_google_clients", {}).values())
         if not clients and self._client is not None:
             clients = [self._client]
@@ -658,6 +725,10 @@ class GeminiService:
         available = self.configured_providers()
 
         def add(provider: str, model: str) -> None:
+            if provider == "cloudflare" and bundle.media and (
+                len(bundle.media) != 1 or not _groq_supported_images(bundle)
+            ):
+                return
             if provider == "groq" and bundle.media:
                 if not _groq_supported_images(bundle):
                     return
@@ -697,8 +768,9 @@ class GeminiService:
             "google": ("openrouter", "groq"),
             "openrouter": ("groq", "google"),
             "groq": ("openrouter", "google"),
+            "cloudflare": ("google", "groq", "openrouter"),
         }.get(primary.provider, ("openrouter", "google", "groq"))
-        for provider in provider_order:
+        for provider in (*provider_order, "cloudflare"):
             model = available.get(provider)
             if model:
                 add(provider, model)
@@ -730,19 +802,23 @@ class GeminiService:
                 provider=route.provider,
                 fallback_allowed=True,
             )
-        if route.provider == "openrouter":
-            if bundle.media and not _openrouter_model_supports_media(route.model):
+        if route.provider in {"openrouter", "cloudflare"}:
+            if (
+                route.provider == "openrouter" and bundle.media
+                and not _openrouter_model_supports_media(route.model)
+            ):
                 raise GeminiRequestError(
                     "Динамическая или текстовая модель OpenRouter не подходит "
                     "для обработки медиа. Пробую другой маршрут.",
                     provider="openrouter",
                     fallback_allowed=True,
                 )
-            return await self._generate_openrouter(
+            return await self._generate_compatible(
                 bundle,
                 previous_interaction_id,
                 history,
                 model=route.model,
+                provider=route.provider,
             )
         if route.provider == "groq" and bundle.media and (
             not _groq_supported_images(bundle)
@@ -926,19 +1002,27 @@ class GeminiService:
         if error.status_code == 429 and self._key_pool(route.provider) is not None:
             # Key deadlines are authoritative; a route-level pause would hide healthy keys.
             return
-        model_missing = route.provider in {"openrouter", "groq"} and error.status_code == 404
+        model_missing = (
+            route.provider in {"openrouter", "groq", "cloudflare"} and error.status_code == 404
+        )
         temporary_failure = (
             error.status_code in {408, 429, 500, 502, 503, 504} or error.transient_failure
         )
-        if not error.quota_exhausted and not model_missing and not temporary_failure:
+        # Each of these providers has a single shared token across its routes.
+        auth_failed = (
+            route.provider in {"openrouter", "cloudflare"} and error.status_code == 401
+        )
+        if not (error.quota_exhausted or model_missing or temporary_failure or auth_failed):
             return
-        if error.quota_exhausted or model_missing or error.status_code == 429:
+        if auth_failed or error.quota_exhausted or model_missing or error.status_code == 429:
             seconds = float(getattr(self._settings, "ai_fallback_cooldown_seconds", 600.0))
         else:
             seconds = float(getattr(self._settings, "ai_transient_cooldown_seconds", 60.0))
         if error.retry_after_seconds is not None and math.isfinite(error.retry_after_seconds):
             seconds = max(1.0, error.retry_after_seconds)
-        provider_wide = error.status_code == 402 and route.provider != "openrouter"
+        provider_wide = auth_failed or (
+            error.status_code == 402 and route.provider != "openrouter"
+        )
         key = (
             (route.provider, "*")
             if provider_wide
@@ -1252,17 +1336,23 @@ class GeminiService:
                         )
                     raise request_error from exc
 
-    async def _generate_openrouter(
+    async def _generate_compatible(
         self,
         bundle: PromptBundle,
         previous_interaction_id: str | None,
         history: tuple[ConversationMessage, ...],
         *,
         model: str,
+        provider: str,
     ) -> GeminiResult:
-        client = self._openrouter_client
+        cloudflare = provider == "cloudflare"
+        client = self._cloudflare_client if cloudflare else self._openrouter_client
+        label = "Cloudflare" if cloudflare else "OpenRouter"
+        max_tokens = self._settings.gemini_max_output_tokens
+        if cloudflare:
+            max_tokens = min(max_tokens, 2048)
         if client is None:
-            raise RuntimeError("OpenRouter client is not initialized")
+            raise RuntimeError(f"{label} client is not initialized")
 
         has_media = bool(bundle.media)
         base_messages = (
@@ -1274,13 +1364,13 @@ class GeminiService:
         continuation_count = 0
         attempt = 0
 
-        async with self._route_request_guard(_ModelRoute("openrouter", model)):
+        async with self._route_request_guard(_ModelRoute(provider, model)):
             while True:
                 try:
-                    if not self.route_allowed("openrouter", model):
+                    if not self.route_allowed(provider, model):
                         raise GeminiRequestError(
                             "Маршрут отключён режимом «Только бесплатно».",
-                            provider="openrouter", fallback_allowed=True,
+                            provider=provider, fallback_allowed=True,
                         )
                     options = _free_openrouter_options(bundle) if self.free_only else {}
                     async with asyncio.timeout(
@@ -1295,9 +1385,7 @@ class GeminiService:
                                 ),
                                 model=model,
                                 temperature=self._settings.gemini_temperature,
-                                max_tokens=(
-                                    self._settings.gemini_max_output_tokens
-                                ),
+                                max_tokens=max_tokens,
                                 combined_text=combined_text,
                                 request_options=options,
                             )
@@ -1314,9 +1402,7 @@ class GeminiService:
                                 "model": model,
                                 "messages": request_messages,
                                 "temperature": self._settings.gemini_temperature,
-                                "max_tokens": (
-                                    self._settings.gemini_max_output_tokens
-                                ),
+                                "max_tokens": max_tokens,
                                 "stream": False,
                                 **options,
                             }
@@ -1327,23 +1413,23 @@ class GeminiService:
                     completion = _extract_chat_completion(response.json())
                     _raise_if_unusable_chat_completion(
                         completion,
-                        provider="openrouter",
+                        provider=provider,
                         requested_model=model,
                     )
                     if not completion.text:
                         raise GeminiRequestError(
-                            "Модель обработала запрос через OpenRouter, но не вернула "
+                            f"{label} не вернул "
                             "текстовый ответ. Попробуйте переформулировать сообщение.",
-                            provider="openrouter",
+                            provider=provider,
                             fallback_allowed=True,
                         )
                     combined_text = _merge_continuation(
                         combined_text, completion.text
                     )
-                    actual_model = _safe_model_id(completion.model)
+                    actual_model = model if cloudflare else _safe_model_id(completion.model)
                     truncated = _needs_continuation(completion.finish_reason)
                     logger.info(
-                        "OpenRouter completion model=%s finish_reason=%s "
+                        f"{label} completion model=%s finish_reason=%s "
                         "continuation=%s",
                         completion.model or model,
                         completion.finish_reason,
@@ -1359,7 +1445,7 @@ class GeminiService:
                             )
                         attempt = 0
                         logger.info(
-                            "Continuing truncated OpenRouter response part=%s",
+                            f"Continuing truncated {label} response part=%s",
                             continuation_count + 1,
                         )
                         continue
@@ -1367,7 +1453,7 @@ class GeminiService:
                         text=_finish_text(combined_text, truncated),
                         interaction_id=None,
                         context_was_reset=bool(previous_interaction_id),
-                        provider="openrouter",
+                        provider=provider,
                         truncated=truncated,
                         model=actual_model,
                     )
@@ -1377,31 +1463,31 @@ class GeminiService:
                             text=_finish_text(combined_text, True),
                             interaction_id=None,
                             context_was_reset=bool(previous_interaction_id),
-                            provider="openrouter",
+                            provider=provider,
                             truncated=True,
                             model=actual_model,
                         )
                     raise
                 except TimeoutError as exc:
                     request_error = GeminiRequestError(
-                        "OpenRouter не успел получить ответ модели за отведённое "
+                        f"{label} не успел получить ответ модели за отведённое "
                         "время. Попробуйте ещё раз или отправьте файл меньшего размера.",
-                        provider="openrouter",
+                        provider=provider,
                         status_code=408,
                         fallback_allowed=True,
                     )
                     if combined_text:
                         self._start_route_cooldown(
-                            _ModelRoute("openrouter", model), request_error,
+                            _ModelRoute(provider, model), request_error,
                         )
                         logger.warning(
-                            "OpenRouter continuation timed out after partial response"
+                            f"{label} continuation timed out after partial response"
                         )
                         return GeminiResult(
                             text=_finish_text(combined_text, True),
                             interaction_id=None,
                             context_was_reset=bool(previous_interaction_id),
-                            provider="openrouter",
+                            provider=provider,
                             truncated=True,
                             model=actual_model,
                         )
@@ -1419,7 +1505,7 @@ class GeminiService:
                     ):
                         delay = min(8.0, (2 ** (attempt - 1)) + random.random())
                         logger.warning(
-                            "Retryable OpenRouter error code=%s attempt=%s type=%s",
+                            f"Retryable {label} error code=%s attempt=%s type=%s",
                             code,
                             attempt,
                             type(exc).__name__,
@@ -1427,18 +1513,22 @@ class GeminiService:
                         await asyncio.sleep(delay)
                         continue
 
-                    logger.exception(
-                        "OpenRouter request failed code=%s type=%s",
+                    logger.warning(
+                        f"{label} request failed code=%s type=%s",
                         code,
                         type(exc).__name__,
                     )
                     request_error = GeminiRequestError(
-                        _friendly_openrouter_error(code),
+                        (
+                            f"Cloudflare Workers AI: ошибка {code or 'соединения'}. "
+                            "Проверьте токен, лимит и активацию модели."
+                            if cloudflare else _friendly_openrouter_error(code)
+                        ),
                         delete_after_seconds=20.0 if code == 429 else None,
-                        provider="openrouter",
+                        provider=provider,
                         status_code=code,
                         fallback_allowed=(
-                            code == 404
+                            code in {401, 404}
                             or _allows_automatic_fallback(exc, code)
                         ),
                         quota_exhausted=_is_quota_error(exc, code),
@@ -1450,13 +1540,13 @@ class GeminiService:
                     )
                     if combined_text:
                         self._start_route_cooldown(
-                            _ModelRoute("openrouter", model), request_error,
+                            _ModelRoute(provider, model), request_error,
                         )
                         return GeminiResult(
                             text=_finish_text(combined_text, True),
                             interaction_id=None,
                             context_was_reset=bool(previous_interaction_id),
-                            provider="openrouter",
+                            provider=provider,
                             truncated=True,
                             model=actual_model,
                         )
@@ -2317,11 +2407,10 @@ def _friendly_openrouter_error(code: int | None) -> str:
             "OpenRouter не смог обработать запрос. Проверьте формат вложения "
             "или попробуйте отправить его отдельно с пояснением."
         )
-    if code in {401, 403}:
-        return (
-            "OpenRouter отклонил ключ или доступ к модели. Владельцу бота нужно "
-            "проверить OPENROUTER_API_KEY и настройки ключа."
-        )
+    if code == 401:
+        return "OpenRouter отклонил авторизацию (401). Проверьте OPENROUTER_API_KEY."
+    if code == 403:
+        return "OpenRouter запретил запрос (403). Проверьте ограничения доступа к модели."
     if code == 402:
         return (
             "На балансе OpenRouter недостаточно средств для этого запроса. "

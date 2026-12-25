@@ -75,6 +75,21 @@ def test_openrouter_provider_requires_its_key(monkeypatch, tmp_path) -> None:
         Settings.from_env(tmp_path / "missing.env")
 
 
+def test_cloudflare_requires_complete_credentials_and_hides_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:test-token")
+    monkeypatch.setenv("AI_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "mock-groq")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "secret-cloudflare")
+    for invalid in ("", "../accounts"):
+        monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", invalid)
+        with pytest.raises(ConfigError, match="CLOUDFLARE_ACCOUNT_ID"):
+            Settings.from_env(tmp_path / "missing.env")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "a" * 32)
+    settings = Settings.from_env(tmp_path / "missing.env")
+    assert settings.cloudflare_api_token == "secret-cloudflare"
+    assert "secret-cloudflare" not in repr(settings)
+
+
 def test_groq_fallback_is_enabled_when_key_is_present(monkeypatch, tmp_path) -> None:
     for name in TOKEN_NAMES:
         monkeypatch.delenv(name, raising=False)

@@ -5,8 +5,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage
 from aiogram.types import (
     BusinessMessagesDeleted,
     Chat,
@@ -17,7 +20,7 @@ from aiogram.types import (
     VideoNote,
 )
 
-from bot.business import BusinessMonitor
+from bot.business import BusinessMessageCaptureMiddleware, BusinessMonitor
 from bot.models import ConversationMessage
 from bot.processor import MessageProcessor, _is_outgoing_business_message
 from bot.storage import BusinessMediaArchiveRecord, BusinessMessageRecord, Storage
@@ -629,6 +632,19 @@ class BusinessMonitorTests(unittest.IsolatedAsyncioTestCase):
         delete_text = self.bot.sent_messages[-1]["text"]
         self.assertIn("удалил", delete_text)
         self.assertIn("Новый текст", delete_text)
+
+    async def test_invalid_peer_skips_generation_but_allows_next_message(self) -> None:
+        middleware = BusinessMessageCaptureMiddleware(self.monitor)
+        handler = AsyncMock()
+        error = TelegramBadRequest(
+            method=SendMessage(chat_id=200, text="test"), message="BUSINESS_PEER_INVALID"
+        )
+        self.bot.send_message = AsyncMock(side_effect=[error, None])
+        await middleware(handler, make_message(text="one"), {})
+        handler.assert_not_awaited()
+        await middleware(handler, make_message(message_id=11, text="two"), {})
+        handler.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_count, 2)
 
     async def test_business_welcome_is_sent_once_to_incoming_contact(self) -> None:
         message = make_message(text="Здравствуйте")

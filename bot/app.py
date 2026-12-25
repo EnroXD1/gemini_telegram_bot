@@ -43,7 +43,9 @@ async def run_bot(settings: Settings) -> None:
     try:
         await storage.open()
         gemini.health.attach_storage(storage)
+        await gemini.initialize_cloudflare(storage)
         await restore_ai_settings(storage, gemini)
+        logger.info("Configured AI providers: %s", ", ".join(gemini.configured_providers()))
         owners_removed = await storage.delete_bot_users(settings.owner_ids)
         if owners_removed:
             logger.info("Removed %s configured owners from usage audit", owners_removed)

@@ -13,6 +13,7 @@ from typing import Any
 
 from aiogram import Bot
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BufferedInputFile,
     BusinessConnection,
@@ -40,6 +41,10 @@ class ArchiveAttachment:
     file_name: str
 
 
+class BusinessPeerUnavailable(Exception):
+    """Telegram rejected delivery before the AI handler ran."""
+
+
 class BusinessMessageCaptureMiddleware(BaseMiddleware):
     def __init__(self, monitor: BusinessMonitor) -> None:
         self._monitor = monitor
@@ -54,6 +59,9 @@ class BusinessMessageCaptureMiddleware(BaseMiddleware):
             try:
                 await self._monitor.capture_message(event)
                 await self._monitor.welcome_contact(event)
+            except BusinessPeerUnavailable:
+                logger.warning("Telegram Business peer unavailable at greeting, skipping reply")
+                return None
             except Exception:
                 logger.exception(
                     "Could not capture business message chat_id=%s message_id=%s",
@@ -146,6 +154,11 @@ class BusinessMonitor:
             await self.storage.release_business_greeting(
                 connection_id=connection_id, chat_id=message.chat.id
             )
+            if (
+                isinstance(exc, TelegramBadRequest)
+                and "BUSINESS_PEER_INVALID" in str(exc).upper()
+            ):
+                raise BusinessPeerUnavailable from exc
             logger.warning(
                 "Could not welcome business contact chat_id=%s: %s",
                 message.chat.id,

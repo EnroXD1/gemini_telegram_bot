@@ -11,13 +11,14 @@ from google.genai.errors import APIError
 
 from bot.control_panel import diagnostics_view
 from bot.gemini import (
+    CLOUDFLARE_MODEL,
     GeminiRequestError,
     GeminiService,
     _detached_request_error,
     _ModelRoute,
     _retry_after_seconds,
 )
-from bot.models import PromptBundle
+from bot.models import MediaPayload, PromptBundle
 
 
 class Clock:
@@ -356,7 +357,116 @@ async def test_quarantine_is_respected_when_automatic_fallback_disabled(factory)
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("code", [400, 401, 403])
+async def test_cloudflare_activation_requires_consent_and_runs_once(factory):
+    create, _ = factory
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if "/run/" in request.url.path:
+            assert json.loads(request.content) == {"prompt": "agree"}
+            return httpx.Response(200, json={"success": True})
+        return completion("Red.")
+
+    service = create(handle)
+    service._cloudflare_client = service._openrouter_client
+    service._cloudflare_client.base_url = "https://cloudflare.test/accounts/id/ai/v1/"
+    service._settings.cloudflare_account_id = "id"
+    storage = AsyncMock()
+    storage.get_runtime_setting.side_effect = [None, "verified"]
+    await service.initialize_cloudflare(storage)
+    assert not calls
+    service._settings.cloudflare_accept_meta_license = True
+    await service.initialize_cloudflare(storage)
+    await service.initialize_cloudflare(storage)
+    assert calls == [
+        f"/accounts/id/ai/run/{CLOUDFLARE_MODEL}", "/accounts/id/ai/v1/chat/completions"
+    ]
+    assert storage.set_runtime_setting.await_args.args[-1] == "verified"
+
+
+async def test_workers_ai_text_photo_and_limits(factory):
+    create, _ = factory
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content))
+        if calls[-1]["model"] != CLOUDFLARE_MODEL:
+            return httpx.Response(503)
+        if len(calls) == 4:
+            return httpx.Response(429, headers={"Retry-After": "43"})
+        return completion()
+
+    service = create(handle, provider="groq")
+    service._model = "groq/main"
+    service._groq_client = service._cloudflare_client = service._openrouter_client
+    service._openrouter_client = None
+    result = await service.generate(PromptBundle("test"), None)
+    assert result.provider == "cloudflare"
+    assert [c["model"] for c in calls] == ["groq/main", CLOUDFLARE_MODEL]
+    service.select_model("cloudflare")
+    photo = MediaPayload("photo", "image", "image/jpeg", b"abc")
+    result = await service.generate(PromptBundle("describe", (photo,)), None)
+    assert result.model == CLOUDFLARE_MODEL
+    assert "data:image/jpeg;base64,YWJj" in json.dumps(calls[-1])
+    assert not any(
+        r.provider == "cloudflare"
+        for r in service._candidate_routes(PromptBundle("", (photo, photo)))
+    )
+    with pytest.raises(GeminiRequestError):
+        await service.generate(PromptBundle("test"), None)
+    assert service.cooldown_remaining("cloudflare", CLOUDFLARE_MODEL) == 43
+    service._free_only = True
+    assert not service.route_allowed("cloudflare", CLOUDFLARE_MODEL)
+
+
+async def test_openrouter_401_respects_disabled_fallback(factory):
+    create, _ = factory
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(401)
+
+    service = create(handle)
+    service._settings.ai_auto_fallback_enabled = False
+    service._groq_client = service._openrouter_client
+    with pytest.raises(GeminiRequestError, match="401"):
+        await service.generate(PromptBundle("test"), None)
+    assert calls == ["vendor/main"]
+
+
+async def test_google_503_openrouter_401_reaches_groq_then_recovers(factory):
+    create, clock = factory
+    calls = []
+
+    def handle(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "vendor/main" and calls.count(model) == 1:
+            return httpx.Response(401)
+        return completion()
+
+    service = create(handle)
+    service._groq_client = service._openrouter_client
+    generate = AsyncMock(side_effect=APIError(503, {"error": {"message": "busy"}}))
+    service._client = SimpleNamespace(
+        aio=SimpleNamespace(interactions=SimpleNamespace(create=generate))
+    )
+    service._provider, service._model = "google", "google/main"
+    for _ in range(2):
+        result = await service.generate(PromptBundle("test"), None)
+        assert result.provider == "groq"
+    assert calls == ["vendor/main", "groq/main", "groq/main"]
+    assert generate.await_count == 1
+    assert service.cooldown_remaining("openrouter", "vendor/reserve") == 600
+    clock.now += 601
+    result = await service.generate(PromptBundle("test"), None)
+    assert result.provider == "openrouter"
+    assert ("openrouter", "*") not in service._route_cooldowns
+
+
+@pytest.mark.parametrize("code", [400, 403])
 async def test_request_specific_errors_do_not_quarantine_other_requests(factory, code):
     create, _ = factory
     service = create(lambda request: httpx.Response(code))

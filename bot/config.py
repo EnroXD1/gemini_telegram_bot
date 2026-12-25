@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -245,6 +246,9 @@ class Settings:
     groq_api_keys: tuple[str, ...] = field(default=(), repr=False)
     math_render_mode: str = "auto"
     groq_vision_model: str = DEFAULT_GROQ_VISION_MODEL
+    cloudflare_account_id: str = field(default="", repr=False)
+    cloudflare_api_token: str = field(default="", repr=False)
+    cloudflare_accept_meta_license: bool = False
 
     @property
     def active_model(self) -> str:
@@ -261,6 +265,15 @@ class Settings:
     @classmethod
     def from_env(cls, env_file: str | Path = ".env") -> Settings:
         load_dotenv(dotenv_path=env_file, override=False)
+
+        account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+        if bool(account) != bool(token):
+            raise ConfigError("Задайте вместе CLOUDFLARE_ACCOUNT_ID и CLOUDFLARE_API_TOKEN")
+        if account and not re.fullmatch(r"[0-9a-fA-F]{32}", account):
+            raise ConfigError("CLOUDFLARE_ACCOUNT_ID должен содержать 32 hex-символа")
+        if token and not re.fullmatch(r"[!-~]+", token):
+            raise ConfigError("Недопустимые символы в CLOUDFLARE_API_TOKEN")
 
         ai_provider = _choice(
             "AI_PROVIDER", "google", {"google", "groq", "openrouter"}
@@ -303,6 +316,9 @@ class Settings:
             gemini_api_key=gemini_api_key,
             google_api_keys=google_keys,
             groq_api_keys=groq_keys,
+            cloudflare_account_id=account,
+            cloudflare_api_token=token,
+            cloudflare_accept_meta_license=_bool("CLOUDFLARE_ACCEPT_META_LICENSE", False),
             gemini_vertex_ai=_bool("GEMINI_VERTEX_AI", False),
             gemini_model=(
                 os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip()

@@ -758,6 +758,7 @@ def create_router(
                     "",
                     "Переключить на модель по умолчанию:",
                     "/model groq",
+                    *(["/model cloudflare"] if "cloudflare" in available else []),
                     "/model openrouter",
                     "/model google",
                     "",
