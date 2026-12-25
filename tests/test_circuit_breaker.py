@@ -436,6 +436,36 @@ async def test_workers_ai_text_photo_and_limits(factory):
     assert not service.route_allowed("cloudflare", CLOUDFLARE_MODEL)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_groq_401_skips_other_models_then_recovers(factory, enabled):
+    create, clock = factory
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(401) if len(calls) == 1 else completion()
+
+    service = create(handle, provider="groq")
+    service._settings.ai_auto_fallback_enabled = enabled
+    service._settings.groq_fallback_models = ("groq/other",)
+    service._model = "groq/main"
+    service._groq_client = service._cloudflare_client = service._openrouter_client
+    service._openrouter_client = None
+    if enabled:
+        for _ in range(2):
+            result = await service.generate(PromptBundle("test"), None)
+            assert result.provider == "cloudflare"
+        assert calls == ["groq/main", CLOUDFLARE_MODEL, CLOUDFLARE_MODEL]
+    else:
+        with pytest.raises(GeminiRequestError):
+            await service.generate(PromptBundle("test"), None)
+        assert calls == ["groq/main"]
+    assert service.cooldown_remaining("groq", "groq/other") == 600
+    clock.now += 601
+    assert (await service.generate(PromptBundle("test"), None)).provider == "groq"
+    assert ("groq", "*") not in service._route_cooldowns
+
+
 async def test_openrouter_401_respects_disabled_fallback(factory):
     create, _ = factory
     calls = []

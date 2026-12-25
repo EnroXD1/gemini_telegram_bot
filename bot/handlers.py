@@ -873,6 +873,7 @@ def create_router(
             f"AI-запросов: {stats.ai_request_count}\n"
             f"Через OpenRouter: {stats.openrouter_request_count}\n"
             f"Через резерв Groq: {stats.groq_request_count}\n"
+            f"Через Cloudflare: {stats.cloudflare_request_count}\n"
             f"Напрямую Google: {stats.google_request_count}\n\n"
             "Business-собеседники считаются отдельно и доступны через /chats."
         )

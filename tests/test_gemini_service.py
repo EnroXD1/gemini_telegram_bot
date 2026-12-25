@@ -1367,6 +1367,20 @@ class GeminiServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(switches), 1)
         self.assertEqual(switches[0].reason, "blocked")
 
+    async def test_single_key_uses_local_history_after_other_provider(self) -> None:
+        history = (ConversationMessage("assistant", "ответ резерва"),)
+        service = make_service(
+            [SimpleNamespace(id="next", output_text="ok")],
+            [SimpleNamespace(text="ok")],
+        )
+        await service.generate(PromptBundle("продолжи"), None, history)
+        prompt = service._client.aio.interactions.calls[0]["input"]
+        self.assertEqual(prompt.count("ответ резерва"), 1)
+        service._interactions_available = False
+        await service.generate(PromptBundle("продолжи"), None, history)
+        prompt = service._client.aio.models.calls[0]["contents"]
+        self.assertEqual(prompt.count("ответ резерва"), 1)
+
     async def test_expired_context_is_retried_without_previous_id(self) -> None:
         service = make_service(
             [
@@ -1375,11 +1389,14 @@ class GeminiServiceTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
-        result = await service.generate(PromptBundle(prompt="вопрос"), "expired")
+        history = (ConversationMessage("assistant", "старый ответ"),)
+        result = await service.generate(PromptBundle(prompt="вопрос"), "expired", history)
 
         self.assertTrue(result.context_was_reset)
         calls = service._client.aio.interactions.calls
         self.assertEqual(calls[0]["previous_interaction_id"], "expired")
+        self.assertEqual(calls[0]["input"], "вопрос")
+        self.assertEqual(calls[1]["input"].count("старый ответ"), 1)
         self.assertNotIn("previous_interaction_id", calls[1])
 
     async def test_location_error_falls_back_to_generate_content(self) -> None:
@@ -1399,7 +1416,8 @@ class GeminiServiceTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        result = await service.generate(bundle, "old-id")
+        history = (ConversationMessage("user", "первый вопрос"),)
+        result = await service.generate(bundle, "old-id", history)
 
         self.assertEqual(result.text, "резервный ответ")
         self.assertIsNone(result.interaction_id)
@@ -1408,6 +1426,7 @@ class GeminiServiceTests(unittest.IsolatedAsyncioTestCase):
         call = service._client.aio.models.calls[0]
         parts = call["contents"]
         self.assertEqual(parts[1].inline_data.data, b"image-bytes")
+        self.assertIn("первый вопрос", parts[-1].text)
         self.assertEqual(parts[1].inline_data.mime_type, "image/jpeg")
 
     async def test_generate_content_stays_enabled_after_location_error(self) -> None:

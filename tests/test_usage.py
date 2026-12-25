@@ -245,6 +245,10 @@ class UsageStorageTests(unittest.IsolatedAsyncioTestCase):
                 )
                 """
             )
+            connection.execute(
+                "INSERT INTO bot_users VALUES "
+                "(300,NULL,'Fallback',1,1,300,'private',NULL,2,2,0,2)"
+            )
             connection.commit()
         finally:
             connection.close()
@@ -263,6 +267,22 @@ class UsageStorageTests(unittest.IsolatedAsyncioTestCase):
             )
             records = await legacy_storage.list_bot_users()
             self.assertEqual(records[0].groq_request_count, 1)
+            self.assertEqual(records[0].google_request_count, 2)
+            self.assertEqual(records[0].cloudflare_request_count, 0)
+            for user_id in (300, 400, 400):
+                await legacy_storage.record_bot_user_activity(
+                    user_id=user_id, username=None, display_name="Test",
+                    chat_id=user_id, chat_type="private", chat_title=None,
+                    ai_provider="cloudflare",
+                )
+            await legacy_storage.close()
+            await legacy_storage.open()
+            stats = await legacy_storage.get_bot_usage_stats()
+            self.assertEqual(stats.cloudflare_request_count, 3)
+            self.assertEqual(stats.ai_request_count, 6)
+            records = await legacy_storage.list_bot_users()
+            self.assertEqual({u.user_id: u.cloudflare_request_count for u in records},
+                             {300: 1, 400: 2})
         finally:
             await legacy_storage.close()
 

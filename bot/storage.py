@@ -74,6 +74,7 @@ class BotUserRecord:
     groq_request_count: int
     google_request_count: int
     is_banned: bool = False
+    cloudflare_request_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,7 @@ class BotUsageStats:
     groq_request_count: int
     google_request_count: int
     inline_users: int = 0
+    cloudflare_request_count: int = 0
 
 
 class Storage:
@@ -241,6 +243,7 @@ class Storage:
                 ai_request_count INTEGER NOT NULL,
                 openrouter_request_count INTEGER NOT NULL,
                 groq_request_count INTEGER NOT NULL DEFAULT 0,
+                cloudflare_request_count INTEGER NOT NULL DEFAULT 0,
                 google_request_count INTEGER NOT NULL
             );
 
@@ -305,6 +308,11 @@ class Storage:
             await self._db.execute(
                 "ALTER TABLE bot_users ADD COLUMN "
                 "groq_request_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "cloudflare_request_count" not in bot_user_columns:
+            await self._db.execute(
+                "ALTER TABLE bot_users ADD COLUMN "
+                "cloudflare_request_count INTEGER NOT NULL DEFAULT 0"
             )
         # A process restart cannot resume in-flight AI/command tasks.
         await self._db.execute(
@@ -787,9 +795,9 @@ class Storage:
                     last_chat_id, last_chat_type, last_chat_title,
                     interaction_count, ai_request_count,
                     openrouter_request_count, groq_request_count,
-                    google_request_count
+                    google_request_count, cloudflare_request_count
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     username = excluded.username,
                     display_name = excluded.display_name,
@@ -806,6 +814,9 @@ class Storage:
                     groq_request_count = (
                         bot_users.groq_request_count
                         + excluded.groq_request_count
+                    ),
+                    cloudflare_request_count = (
+                        bot_users.cloudflare_request_count + excluded.cloudflare_request_count
                     ),
                     google_request_count = (
                         bot_users.google_request_count
@@ -825,6 +836,7 @@ class Storage:
                     openrouter_increment,
                     groq_increment,
                     google_increment,
+                    int(ai_provider == "cloudflare"),
                 ),
             )
             await db.commit()
@@ -1034,6 +1046,7 @@ class Storage:
                     COALESCE(SUM(openrouter_request_count), 0)
                         AS openrouter_request_count,
                     COALESCE(SUM(groq_request_count), 0) AS groq_request_count,
+                    COALESCE(SUM(cloudflare_request_count), 0) AS cloudflare_request_count,
                     COALESCE(SUM(google_request_count), 0) AS google_request_count
                 FROM bot_users
                 """,
@@ -1055,6 +1068,7 @@ class Storage:
             openrouter_request_count=int(row["openrouter_request_count"]),
             groq_request_count=int(row["groq_request_count"]),
             google_request_count=int(row["google_request_count"]),
+            cloudflare_request_count=int(row["cloudflare_request_count"]),
         )
 
     async def get_business_auto_reply_enabled(
@@ -1559,6 +1573,7 @@ def _bot_user_from_row(row: aiosqlite.Row) -> BotUserRecord:
         openrouter_request_count=int(row["openrouter_request_count"]),
         groq_request_count=int(row["groq_request_count"]),
         google_request_count=int(row["google_request_count"]),
+        cloudflare_request_count=int(row["cloudflare_request_count"]),
         is_banned=bool(row["is_banned"]),
     )
 
